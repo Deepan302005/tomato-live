@@ -1,0 +1,28 @@
+# Local dev stack:  docker compose up -d mongo redis        (infra only, run the app with `npm run dev`)
+#                   docker compose up --build               (infra + app on http://localhost:3000)
+services:
+  mongo:
+    image: mongo:7
+    ports: ["27017:27017"]
+    volumes: [mongo-data:/data/db]
+  redis:
+    image: redis:7-alpine
+    # noeviction is required by BullMQ; --appendonly keeps queued jobs across restarts
+    command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes: [redis-data:/data]
+  app:
+    build: .
+    depends_on: [mongo, redis]
+    ports: ["3000:3000"]
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      MONGODB_URI: mongodb://mongo:27017/tomato_live
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-local-compose-secret-change-me-please}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      ENABLE_EVAL_ENDPOINTS: ${ENABLE_EVAL_ENDPOINTS:-true}
+volumes:
+  mongo-data:
+  redis-data:

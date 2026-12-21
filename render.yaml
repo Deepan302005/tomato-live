@@ -1,0 +1,25 @@
+# Render Blueprint (optional). MongoDB must be external (e.g. MongoDB Atlas free tier): set MONGODB_URI in the dashboard.
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: tomato-redis, property: connectionString }
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_ENDPOINTS
+        value: "true"
+  - type: keyvalue
+    name: tomato-redis
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
