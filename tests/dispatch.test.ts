@@ -120,9 +120,148 @@ describe('M4 dispatch behaviour', () => {
 
     const ok = await accept(a.riders[1], second.offer_id);
     expect(ok.status).toBe(200);
-    expect(ok.body).toMatchObject({ order_id: o.id, status: 'ACCEPTED', order: { rider_id: a.riders[1].id } });
+    expect(ok.body).toMatchObject({
+      order_id: o.id,
+      status: 'ACCEPTED',
+      order: { rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' },
+    });
     expect((await Order.findById(o.id).lean())?.riderId?.toString()).toBe(a.riders[1].id);
+    expect((await Order.findById(o.id).lean())?.dispatchStatus).toBe('ASSIGNED');
     expect((await Offer.findById(first.offer_id).lean())?.status).toBe('EXPIRED');
+    expect((await Offer.findById(second.offer_id).lean())?.status).toBe('ACCEPTED');
+  });
+
+  it('continuous pings from two riders: expired offer 1 cascades to rider 2 who accepts and becomes ASSIGNED', async () => {
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.8));
+    await ping(app, a.riders[1], at(R, 1.8));
+    const o = await acceptedOrderFlow();
+
+    const first = await firstOffer(a.riders[0]);
+    expect(first.order_id).toBe(o.id);
+
+    // Keep both riders continuously pinging while offer 1 expires
+    let pinging = true;
+    const pinger = (async () => {
+      while (pinging) {
+        await ping(app, a.riders[0], at(R, 0.8));
+        await ping(app, a.riders[1], at(R, 1.8));
+        await sleep(150);
+      }
+    })();
+    try {
+      const second = await firstOffer(a.riders[1]);
+      expect(second.order_id).toBe(o.id);
+      const res = await accept(a.riders[1], second.offer_id);
+      expect(res.status).toBe(200);
+      expect(res.body.order).toMatchObject({ id: o.id, rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' });
+      expect((await Offer.findById(first.offer_id).lean())?.status).toBe('EXPIRED');
+      expect((await Offer.findById(second.offer_id).lean())?.status).toBe('ACCEPTED');
+    } finally {
+      pinging = false;
+      await pinger;
+    }
+  });
+
+  it('recovers from orphan PENDING Offer records (expired and unexpired) not referenced by currentOffer', async () => {
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.8));
+    await ping(app, a.riders[1], at(R, 1.6));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Case A: unexpired orphan PENDING offer on rider 1 (e.g., crash before setting currentOffer)
+    const orphan = await Offer.create({
+      orderId: o.id,
+      riderId: a.riders[1].id,
+      status: 'PENDING',
+      distanceKm: 1.6,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    await dispatchQueue.resume();
+    const first = await firstOffer(a.riders[0]);
+    expect(first.order_id).toBe(o.id);
+
+    // Rider 0 ignores -> expires -> dispatch must recover orphan PENDING offer for rider 1
+    const second = await firstOffer(a.riders[1]);
+    expect(second.offer_id).toBe(String(orphan._id));
+    const ok = await accept(a.riders[1], second.offer_id);
+    expect(ok.status).toBe(200);
+    expect(ok.body.order).toMatchObject({ rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' });
+
+    // Case B: expired orphan PENDING offer on a fresh order
+    const o2 = await placeOrder(app, a.customers[0], R, 600);
+    await payOrder(app, o2);
+    await dispatchQueue.pause();
+    await setStatus(app, R.token, o2.id, 'ACCEPTED');
+    await Offer.create({
+      orderId: o2.id,
+      riderId: a.riders[0].id,
+      status: 'PENDING',
+      distanceKm: 0.8,
+      expiresAt: new Date(Date.now() - 10_000),
+    });
+    expect(await processDispatch({ orderId: o2.id, attempt: 0 })).toBe('offered');
+    const rec = await firstOffer(a.riders[0]);
+    expect(rec.order_id).toBe(o2.id);
+    await dispatchQueue.resume();
+  });
+
+  it('recovers from stale CANCELLED Offer records on dispatchable orders', async () => {
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.8));
+    await ping(app, a.riders[1], at(R, 1.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Pre-existing stale CANCELLED offer for rider 1 while order is still dispatchable
+    await Offer.create({
+      orderId: o.id,
+      riderId: a.riders[1].id,
+      status: 'CANCELLED',
+      distanceKm: 1.5,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    await dispatchQueue.resume();
+    await firstOffer(a.riders[0]);
+    const second = await firstOffer(a.riders[1]);
+    expect(second.order_id).toBe(o.id);
+    const ok = await accept(a.riders[1], second.offer_id);
+    expect(ok.status).toBe(200);
+    expect(ok.body.order).toMatchObject({ rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' });
+  });
+
+  it('never re-offers an order to a rider whose offer genuinely EXPIRED, and preserves active/accepted offers', async () => {
+    config.dispatch.maxAttempts = 3;
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.8));
+    const o = await acceptedOrderFlow();
+
+    const first = await firstOffer(a.riders[0]);
+    // Active offer must never be deleted by concurrent processDispatch
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offer_outstanding');
+    expect(await Offer.findById(first.offer_id).lean()).not.toBeNull();
+
+    // Wait for expiry and maxAttempts=3 retries with only rider 0 online -> rider 0 is NOT re-offered
+    const failed = await waitFor(async () => (await Order.findById(o.id).lean())?.dispatchStatus === 'FAILED', 8000, 100);
+    expect(failed).toBe(true);
+    expect(await Offer.countDocuments({ orderId: o.id, riderId: a.riders[0].id })).toBe(1);
+    expect((await Offer.findById(first.offer_id).lean())?.status).toBe('EXPIRED');
+
+    // Accepted offer is never deleted or expired by processDispatch / processExpiry
+    await ping(app, a.riders[1], at(R, 1.0));
+    await Order.updateOne({ _id: o.id }, { $set: { dispatchStatus: 'SEARCHING' } });
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offered');
+    const second = await firstOffer(a.riders[1]);
+    expect((await accept(a.riders[1], second.offer_id)).status).toBe(200);
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('skipped');
+    expect(await processExpiry({ orderId: o.id, offerId: second.offer_id }, true)).toBe('already_accepted');
     expect((await Offer.findById(second.offer_id).lean())?.status).toBe('ACCEPTED');
   });
 
