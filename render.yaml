@@ -1,8 +1,9 @@
-# Render Blueprint (optional). MongoDB must be external (e.g. MongoDB Atlas free tier): set MONGODB_URI in the dashboard.
+
 services:
   - type: web
     name: tomato-live
     runtime: docker
+    plan: free
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
@@ -19,7 +20,10 @@ services:
         value: whsec_aiopen_r2_test
       - key: ENABLE_EVAL_ENDPOINTS
         value: "true"
+
   - type: keyvalue
     name: tomato-redis
+    plan: free
     ipAllowList: []
     maxmemoryPolicy: noeviction
+
