@@ -49,7 +49,7 @@ a sweeper re-creates lost jobs (§5).
 |---|---|---|
 | `users` | `role` (customer/restaurant/rider/admin), `email`, `passwordHash`, `capacity` (rider), `location` (restaurant pickup / customer default drop) | `email` unique; `role` |
 | `orders` | `customerId, restaurantId, items[], total, status, history[], pickup, dropoff, paymentStatus, refundRequired, idempotencyKey+requestHash, **riderId, riderSlot**, `currentOffer{offerId,riderId,expiresAt}`, `dispatchStatus/Attempts/HeartbeatAt`, `promisedAt`, per-status timestamps | **`uniq_customer_idem_key`** unique partial `(customerId, idempotencyKey)` · **`uniq_rider_slot`** unique partial `(riderId, riderSlot)` · `(customerId, createdAt)` · `(restaurantId, status, createdAt)` · `(status, dispatchStatus, dispatchHeartbeatAt)` (sweeper) · `currentOffer.expiresAt` sparse |
-| `offers` | `orderId, riderId, status (PENDING/ACCEPTED/EXPIRED/CANCELLED), expiresAt, distanceKm` | `(orderId, riderId)` unique (a rider is never offered the same order twice) · `(riderId, status, expiresAt)` (offer inbox) |
+| `offers` | `orderId, riderId, status (PENDING/ACCEPTED/EXPIRED/CANCELLED), expiresAt, expiredAt, distanceKm` | **`uniq_pending_order_rider`** partial unique `(orderId, riderId)` where `status = 'PENDING'` (at most 1 pending offer per rider/order while preserving `EXPIRED` audit rows) · `idx_offer_order_rider_history` `(orderId, riderId, createdAt)` · `(riderId, status, expiresAt)` (offer inbox) |
 | `paymentevents` | `eventId, type, orderId, amount, state (PROCESSING/PROCESSED/REJECTED), outcome, httpStatus` | `eventId` **unique** (webhook idempotency) |
 | `supportinteractions` | `userId, orderId, question, intent, source, delayReason, isLate` | `(delayReason, createdAt)` (ops report) · `(userId, createdAt)` |
 
@@ -103,7 +103,9 @@ sequenceDiagram
     W->>Q: dispatch-order → next nearest eligible rider
   end
 ```
+* **Candidate priority & cooldown retry:** Riders who have never received an offer for the order (fresh, nearest first) are always tried before previously expired riders. Expired `Offer` rows remain `EXPIRED` (never reused or deleted, so old `offer_id`s remain rejected with `409 OFFER_EXPIRED`). After `OFFER_COOLDOWN_SECONDS` (default `60 s`) and below `MAX_OFFERS_PER_RIDER` (default `3`), a rider may receive a **new** `Offer` document (`new offer_id`) if no fresh rider is eligible.
 * No eligible rider ⇒ re-queue every `DISPATCH_RETRY_DELAY_MS` up to `DISPATCH_MAX_ATTEMPTS`, then `dispatch_status = FAILED`.
+* **Index migration:** `ensureIndexes()` runs `migrateOfferIndexes()` at startup to drop the legacy full-unique `offers.orderId_1_riderId_1` index if present before creating `uniq_pending_order_rider`. You can also run `npm run migrate:indexes` ahead of a rolling deploy.
 * Cancellation clears `currentOffer` and cancels pending offers; late workers see a non-dispatchable order and stop.
 * **Sweeper** (repeatable job every 15 s): removes stale riders from Redis, runs expiry for offers whose timer job was lost, and re-enqueues orders stuck in `SEARCHING` (covers crash between "order accepted" and "job enqueued").
 
@@ -114,7 +116,7 @@ Principle: **the database decides, jobs and API calls only propose.** There are 
 | Invariant | Mechanism |
 |---|---|
 | An order is never assigned to two riders | Accept = one `findOneAndUpdate` on the *order*: `{_id, riderId:null, status∈{ACCEPTED,READY}, currentOffer.offerId==offer, currentOffer.expiresAt>now}` → `$set riderId, riderSlot, currentOffer:null`. Only one concurrent caller can match `riderId:null`. Tested with forged competing offers (1 winner of 4). |
-| At most one outstanding offer per order | Offer creation is followed by a CAS on `order.currentOffer` (`null` or expired). If a concurrent dispatch job loses the CAS (`lost_race`), its unclaimed `Offer` row is deleted immediately so backup riders remain eligible for future attempts. Concurrent dispatch jobs: 12 parallel `processDispatch` calls + 2 competing BullMQ `Worker` instances → exactly 1 `offered`. |
+| At most one outstanding offer per order | Partial unique index `uniq_pending_order_rider` prevents two `PENDING` offers per `(orderId, riderId)`, and offer creation is followed by a CAS on `order.currentOffer` (`null` or expired). If a concurrent dispatch job loses the CAS (`lost_race`), its unclaimed `Offer` row is deleted immediately so backup riders remain eligible for future attempts. Concurrent dispatch jobs: 12 parallel `processDispatch` calls (both initial and post-cooldown retry) + 2 competing BullMQ `Worker` instances → exactly 1 `offered`. |
 | A rider never exceeds capacity | Each active order occupies a **slot** `riderSlot ∈ [0, capacity)`; unique partial index `(riderId, riderSlot)` makes a 3rd concurrent claim fail with `E11000`. Accept tries slots 0…cap-1; all taken ⇒ `409 RIDER_AT_CAPACITY` (offer stays pending so the rider can retry before expiry). Slot is `$unset` atomically with `DELIVERED`/`CANCELLED`. No counter ⇒ nothing to drift or reconcile. |
 | Late acceptance is safe | Expiry is part of the accept predicate (`expiresAt > now` evaluated by MongoDB), so a delayed/lost timer job cannot make an expired offer acceptable. Verified by freezing the queue. |
 | Expiry vs. accept race | Expiry clears `currentOffer` only if `riderId:null` — it loses to a concurrent accept; it then leaves the (accepted) offer untouched. |

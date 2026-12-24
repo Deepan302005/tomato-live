@@ -9,6 +9,14 @@ import { DispatchJobData, ExpiryJobData, enqueueDispatch, enqueueOfferExpiry } f
 
 const isDup = (e: unknown) => !!e && typeof e === 'object' && (e as { code?: number }).code === 11000;
 
+interface Candidate {
+  rider_id: string;
+  distance_km: number;
+  isRetry: boolean;
+  priorExpiredCount: number;
+  lastExpiredMs: number;
+}
+
 /**
  * One dispatch step for an order: offer it to the nearest eligible online rider.
  * Runs ONLY inside BullMQ workers. Idempotent and safe to run concurrently / twice.
@@ -16,6 +24,7 @@ const isDup = (e: unknown) => !!e && typeof e === 'object' && (e as { code?: num
 export async function processDispatch(data: DispatchJobData): Promise<string> {
   const { orderId, attempt } = data;
   const now = new Date();
+  const nowMs = now.getTime();
   logger.info({ orderId, attempt }, 'dispatch attempt started');
 
   const order = (await Order.findById(orderId).lean()) as OrderLean | null;
@@ -30,7 +39,7 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
   if (!currentOrder || !DISPATCHABLE_STATUSES.includes(currentOrder.status) || currentOrder.riderId) return 'skipped';
   if (currentOrder.currentOffer && currentOrder.currentOffer.expiresAt > new Date()) return 'offer_outstanding';
 
-  // Reconcile stale CANCELLED or expired-orphan PENDING offers so they cannot permanently block a rider.
+  // Reconcile stale CANCELLED or expired-orphan PENDING offers (never touch EXPIRED audit rows or ACCEPTED/active offers).
   const existingOffers = await Offer.find({ orderId }).select('_id status expiresAt').lean();
   const staleCancelledIds = existingOffers.filter((o) => o.status === 'CANCELLED').map((o) => o._id);
   const expiredOrphanIds = existingOffers
@@ -59,15 +68,70 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
   }
 
   const nearby = await nearestRiders(currentOrder.pickup, config.dispatch.radiusKm, config.dispatch.maxCandidates);
-  // Only exclude riders whose offers genuinely expired or were already accepted.
-  const alreadyOffered = new Set(
-    (await Offer.find({ orderId, status: { $in: ['EXPIRED', 'ACCEPTED'] } }).distinct('riderId')).map(String),
-  );
-  const fresh = nearby.filter((n) => !alreadyOffered.has(n.rider_id));
 
-  let eligible: typeof fresh = [];
-  if (fresh.length) {
-    const ids = fresh.map((f) => f.rider_id);
+  // Build per-rider offer history from preserved EXPIRED and ACCEPTED audit records.
+  const historyRows = await Offer.find({ orderId, status: { $in: ['EXPIRED', 'ACCEPTED'] } })
+    .select('riderId status expiredAt expiresAt')
+    .lean();
+  const acceptedRiders = new Set<string>();
+  const expiredStats = new Map<string, { count: number; lastExpiredMs: number }>();
+  for (const row of historyRows) {
+    const rid = String(row.riderId);
+    if (row.status === 'ACCEPTED') {
+      acceptedRiders.add(rid);
+      continue;
+    }
+    const expMs = (row.expiredAt ?? row.expiresAt).getTime();
+    const prev = expiredStats.get(rid);
+    expiredStats.set(rid, {
+      count: (prev?.count ?? 0) + 1,
+      lastExpiredMs: prev ? Math.max(prev.lastExpiredMs, expMs) : expMs,
+    });
+  }
+
+  const freshPool: Candidate[] = [];
+  const retryPool: Candidate[] = [];
+  let alreadyAcceptedCount = 0;
+  let coolingDownCount = 0;
+  let maxOffersExcludedCount = 0;
+
+  for (const n of nearby) {
+    if (acceptedRiders.has(n.rider_id)) {
+      alreadyAcceptedCount++;
+      continue;
+    }
+    const exp = expiredStats.get(n.rider_id);
+    if (!exp) {
+      freshPool.push({ rider_id: n.rider_id, distance_km: n.distance_km, isRetry: false, priorExpiredCount: 0, lastExpiredMs: 0 });
+      continue;
+    }
+    if (exp.count >= config.dispatch.maxOffersPerRider) {
+      maxOffersExcludedCount++;
+      continue;
+    }
+    if (nowMs - exp.lastExpiredMs < config.dispatch.offerCooldownMs) {
+      coolingDownCount++;
+      continue;
+    }
+    retryPool.push({
+      rider_id: n.rider_id,
+      distance_km: n.distance_km,
+      isRetry: true,
+      priorExpiredCount: exp.count,
+      lastExpiredMs: exp.lastExpiredMs,
+    });
+  }
+
+  // Prioritize riders who have never received an offer; for retries, prefer fewest offers then longest rested.
+  retryPool.sort(
+    (a, b) => a.priorExpiredCount - b.priorExpiredCount || a.lastExpiredMs - b.lastExpiredMs || a.distance_km - b.distance_km,
+  );
+  const preCapacity = [...freshPool, ...retryPool];
+
+  let eligibleFresh: Candidate[] = [];
+  let eligibleRetry: Candidate[] = [];
+  if (preCapacity.length) {
+    const ids = preCapacity.map((c) => c.rider_id);
     const [riders, loads] = await Promise.all([
       User.find({ _id: { $in: ids }, role: 'rider' }).select('capacity').lean(),
       Order.aggregate<{ _id: unknown; n: number }>([
@@ -77,25 +141,31 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
     ]);
     const cap = new Map(riders.map((r) => [String(r._id), r.capacity ?? 2]));
     const load = new Map(loads.map((l) => [String(l._id), l.n]));
-    eligible = fresh.filter((f) => cap.has(f.rider_id) && (load.get(f.rider_id) ?? 0) < cap.get(f.rider_id)!);
+    const hasCapacity = (c: Candidate) => cap.has(c.rider_id) && (load.get(c.rider_id) ?? 0) < cap.get(c.rider_id)!;
+    eligibleFresh = freshPool.filter(hasCapacity);
+    eligibleRetry = retryPool.filter(hasCapacity);
   }
 
-  const capacityFilteredCount = fresh.length - eligible.length;
+  const candidates = [...eligibleFresh, ...eligibleRetry];
+  const capacityFilteredCount = preCapacity.length - candidates.length;
   logger.info(
     {
       orderId,
       attempt,
       radiusKm: config.dispatch.radiusKm,
       nearbyCount: nearby.length,
-      alreadyOfferedCount: alreadyOffered.size,
-      freshCount: fresh.length,
+      freshCount: freshPool.length,
+      retryCandidateCount: retryPool.length,
+      alreadyAcceptedCount,
+      coolingDownCount,
+      maxOffersExcludedCount,
       capacityFilteredCount,
-      eligibleCount: eligible.length,
+      eligibleCount: candidates.length,
     },
     'dispatch candidates evaluated',
   );
 
-  for (const cand of eligible) {
+  for (const cand of candidates) {
     const expiresAt = new Date(Date.now() + config.dispatch.offerTtlMs);
     let offerId: Types.ObjectId;
     let reusedOrphan = false;
@@ -119,8 +189,9 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
       if (!latestOrder || !DISPATCHABLE_STATUSES.includes(latestOrder.status) || latestOrder.riderId) return 'skipped';
       if (latestOrder.currentOffer && latestOrder.currentOffer.expiresAt > new Date()) return 'offer_outstanding';
 
-      const existing = await Offer.findOne({ orderId, riderId: cand.rider_id }).lean();
-      if (!existing || existing.status === 'EXPIRED' || existing.status === 'ACCEPTED') continue;
+      // Partial unique index only conflicts on PENDING; only inspect PENDING/CANCELLED so EXPIRED IDs are never reused.
+      const existing = await Offer.findOne({ orderId, riderId: cand.rider_id, status: { $in: ['PENDING', 'CANCELLED'] } }).lean();
+      if (!existing) continue;
 
       if (existing.status === 'CANCELLED' || existing.expiresAt <= new Date()) {
         const del = await Offer.deleteOne({ _id: existing._id, status: existing.status });
@@ -182,7 +253,16 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
     }
     await enqueueOfferExpiry(orderId, String(offerId), config.dispatch.offerTtlMs);
     logger.info(
-      { orderId, attempt, riderId: cand.rider_id, offerId: String(offerId), distanceKm: cand.distance_km, reusedOrphan },
+      {
+        orderId,
+        attempt,
+        riderId: cand.rider_id,
+        offerId: String(offerId),
+        distanceKm: cand.distance_km,
+        offerType: cand.isRetry ? 'retry' : 'fresh',
+        priorExpiredOffers: cand.priorExpiredCount,
+        reusedOrphan,
+      },
       'dispatch offer created',
     );
     return 'offered';
@@ -191,13 +271,17 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
   const reason =
     nearby.length === 0
       ? 'NO_ONLINE_RIDERS_IN_RADIUS'
-      : fresh.length === 0
-        ? 'ALL_NEARBY_RIDERS_ALREADY_OFFERED'
-        : eligible.length === 0
-          ? 'ALL_FRESH_RIDERS_AT_CAPACITY_OR_INELIGIBLE'
+      : preCapacity.length === 0
+        ? coolingDownCount > 0 && maxOffersExcludedCount === 0
+          ? 'ALL_NEARBY_RIDERS_IN_COOLDOWN'
+          : maxOffersExcludedCount > 0 && coolingDownCount === 0
+            ? 'ALL_NEARBY_RIDERS_MAX_OFFERS_REACHED'
+            : 'ALL_NEARBY_RIDERS_UNAVAILABLE_AFTER_OFFERS'
+        : candidates.length === 0
+          ? 'ALL_CANDIDATE_RIDERS_AT_CAPACITY_OR_INELIGIBLE'
           : 'ALL_CANDIDATES_CONCURRENTLY_CLAIMED';
 
-  // Nobody eligible right now: keep trying until riders appear / free up, then give up.
+  // Nobody eligible right now: keep trying until riders appear / cool down / free up, then give up.
   if (attempt + 1 >= config.dispatch.maxAttempts) {
     await Order.updateOne(
       { _id: orderId, riderId: null, status: { $in: DISPATCHABLE_STATUSES }, currentOffer: null },
@@ -210,10 +294,12 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
         maxAttempts: config.dispatch.maxAttempts,
         radiusKm: config.dispatch.radiusKm,
         nearbyCount: nearby.length,
-        alreadyOfferedCount: alreadyOffered.size,
-        freshCount: fresh.length,
+        freshCount: freshPool.length,
+        retryCandidateCount: retryPool.length,
+        coolingDownCount,
+        maxOffersExcludedCount,
         capacityFilteredCount,
-        eligibleCount: eligible.length,
+        eligibleCount: candidates.length,
         reason,
       },
       'dispatch gave up: no eligible rider',
@@ -236,12 +322,13 @@ export async function processDispatch(data: DispatchJobData): Promise<string> {
  */
 export async function processExpiry(data: ExpiryJobData, requeue = true): Promise<string> {
   const { orderId, offerId } = data;
+  const now = new Date();
   const cleared = await Order.updateOne(
     { _id: orderId, riderId: null, 'currentOffer.offerId': offerId },
-    { $set: { currentOffer: null, dispatchStatus: 'SEARCHING', dispatchHeartbeatAt: new Date() } },
+    { $set: { currentOffer: null, dispatchStatus: 'SEARCHING', dispatchHeartbeatAt: now } },
   );
   if (cleared.modifiedCount === 1) {
-    await Offer.updateOne({ _id: offerId, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
+    await Offer.updateOne({ _id: offerId, status: 'PENDING' }, { $set: { status: 'EXPIRED', expiredAt: now } });
     let retryJobId: string | undefined;
     if (requeue) {
       const retryJob = await enqueueDispatch(orderId, 0, 0); // offer to the next eligible rider
@@ -257,7 +344,7 @@ export async function processExpiry(data: ExpiryJobData, requeue = true): Promis
     logger.info({ orderId, offerId, outcome: 'already_accepted' }, 'offer expiry skipped');
     return 'already_accepted';
   }
-  await Offer.updateOne({ _id: offerId, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
+  await Offer.updateOne({ _id: offerId, status: 'PENDING' }, { $set: { status: 'EXPIRED', expiredAt: now } });
   logger.info({ orderId, offerId, outcome: 'stale' }, 'offer expiry skipped');
   return 'stale';
 }

@@ -20,6 +20,8 @@ services:
         value: whsec_aiopen_r2_test
       - key: ENABLE_EVAL_ENDPOINTS
         value: "true"
+      - key: RUN_WORKERS
+        value: "true"
 
   - type: keyvalue
     name: tomato-redis

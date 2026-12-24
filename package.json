@@ -16,7 +16,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "seed": "tsx scripts/seed.ts",
-    "simulate": "tsx scripts/simulator.ts"
+    "simulate": "tsx scripts/simulator.ts",
+    "migrate:indexes": "tsx scripts/migrate-offer-index.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

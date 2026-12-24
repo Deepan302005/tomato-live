@@ -100,6 +100,7 @@ Full commented list in [`.env.example`](.env.example). The important ones:
 | `ENABLE_EVAL_ENDPOINTS` | `false` | Enables `POST /api/eval/actors` — **set `true` on the evaluation deployment** |
 | `RUN_WORKERS` | `true` | Run the BullMQ worker inside the API process |
 | `OFFER_TTL_SECONDS` / `DISPATCH_RADIUS_KM` | `30` / `5` | Offer window / search radius |
+| `OFFER_COOLDOWN_SECONDS` / `MAX_OFFERS_PER_RIDER` | `60` / `3` | Cooldown before re-offering an expired rider / max offers per rider per order |
 | `RIDER_OFFLINE_AFTER_SECONDS` | `60` | Liveness window |
 | `AI_PROVIDER` / `AI_API_KEY` / `AI_MODEL` / `AI_BASE_URL` | `none` | Optional LLM (`openai` = OpenAI-compatible, `anthropic`). Keys are only read from env, never returned or logged |
 | `TRUST_PROXY` | `0` | Set `1` behind Render/Railway/Heroku |
@@ -195,7 +196,7 @@ $a.riders[0]
 ```bash
 docker compose up -d mongo redis      # tests need real MongoDB and Redis >= 6.2 (or Memurai on Windows)
 npm run typecheck
-npm test                              # 70 tests, ~44 s on Windows. Uses Mongo db "tomato_live_test" and Redis DB 15 (flushed!)
+npm test                              # Uses Mongo db "tomato_live_test" and Redis DB 15 (flushed!)
 ```
 Override with `MONGODB_URI` / `REDIS_URL` env vars if needed. **Never point tests at a database you care about** — they wipe it.
 

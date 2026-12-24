@@ -9,13 +9,18 @@ const offerSchema = new Schema(
     status: { type: String, enum: OFFER_STATUSES, default: 'PENDING', required: true },
     distanceKm: Number,
     expiresAt: { type: Date, required: true },
+    expiredAt: Date,
     acceptedAt: Date,
   },
   { timestamps: true },
 );
 
-// A rider is never offered the same order twice.
-offerSchema.index({ orderId: 1, riderId: 1 }, { unique: true });
+// At most ONE active PENDING offer per (orderId, riderId), while preserving historical EXPIRED rows for audit/cooldown.
+offerSchema.index(
+  { orderId: 1, riderId: 1 },
+  { unique: true, partialFilterExpression: { status: 'PENDING' }, name: 'uniq_pending_order_rider' },
+);
+offerSchema.index({ orderId: 1, riderId: 1, createdAt: -1 }, { name: 'idx_offer_order_rider_history' });
 offerSchema.index({ riderId: 1, status: 1, expiresAt: 1 });
 
 export type OfferLean = InferSchemaType<typeof offerSchema>;

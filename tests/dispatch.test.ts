@@ -5,7 +5,7 @@ import type { Express } from 'express';
 import { Worker } from 'bullmq';
 import { config } from '../src/config';
 import { redis, KEYS, createBullConnection } from '../src/infra/redis';
-import { Offer, Order } from '../src/models';
+import { Offer, Order, ensureIndexes } from '../src/models';
 import { processDispatch, processExpiry } from '../src/modules/dispatch/dispatch.service';
 import { DISPATCH_QUEUE, dispatchQueue, enqueueDispatch } from '../src/modules/dispatch/queue';
 import { Actor, Actors, auth, makeActors, payOrder, ping, placeOrder, resetData, setStatus, setupInfra, sleep, teardownInfra, waitFor } from './helpers';
@@ -236,8 +236,9 @@ describe('M4 dispatch behaviour', () => {
     expect(ok.body.order).toMatchObject({ rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' });
   });
 
-  it('never re-offers an order to a rider whose offer genuinely EXPIRED, and preserves active/accepted offers', async () => {
+  it('never re-offers during cooldown to a rider whose offer EXPIRED, and preserves active/accepted offers', async () => {
     config.dispatch.maxAttempts = 3;
+    config.dispatch.offerCooldownMs = 30_000;
     a = await makeActors(app, 2, 1, 1);
     const R = a.restaurants[0];
     await ping(app, a.riders[0], at(R, 0.8));
@@ -248,7 +249,7 @@ describe('M4 dispatch behaviour', () => {
     expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offer_outstanding');
     expect(await Offer.findById(first.offer_id).lean()).not.toBeNull();
 
-    // Wait for expiry and maxAttempts=3 retries with only rider 0 online -> rider 0 is NOT re-offered
+    // Wait for expiry and maxAttempts=3 retries during cooldown -> rider 0 is NOT rapidly re-offered
     const failed = await waitFor(async () => (await Order.findById(o.id).lean())?.dispatchStatus === 'FAILED', 8000, 100);
     expect(failed).toBe(true);
     expect(await Offer.countDocuments({ orderId: o.id, riderId: a.riders[0].id })).toBe(1);
@@ -263,6 +264,110 @@ describe('M4 dispatch behaviour', () => {
     expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('skipped');
     expect(await processExpiry({ orderId: o.id, offerId: second.offer_id }, true)).toBe('already_accepted');
     expect((await Offer.findById(second.offer_id).lean())?.status).toBe('ACCEPTED');
+  });
+
+  it('retries expired rider with a NEW offer ID after cooldown, while old expired offer ID stays rejected', async () => {
+    config.dispatch.offerTtlMs = 800;
+    config.dispatch.offerCooldownMs = 600;
+    config.dispatch.retryDelayMs = 150;
+    config.dispatch.maxOffersPerRider = 2;
+    a = await makeActors(app, 1, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.8));
+    const o = await acceptedOrderFlow();
+
+    const first = await firstOffer(a.riders[0]);
+    // Wait until offer 1 expires
+    await waitFor(async () => (await Offer.findById(first.offer_id).lean())?.status === 'EXPIRED', 5000, 50);
+
+    // Immediately during cooldown: no second offer yet
+    await sleep(100);
+    expect(await Offer.countDocuments({ orderId: o.id, riderId: a.riders[0].id })).toBe(1);
+
+    // After cooldown elapses: worker issues a NEW offer ID (old offer remains EXPIRED)
+    const second = await waitFor(
+      async () => (await offersOf(a.riders[0])).find((of) => of.offer_id !== first.offer_id),
+      6000,
+      80,
+    );
+    expect(second.offer_id).not.toBe(first.offer_id);
+    expect((await Offer.findById(first.offer_id).lean())?.status).toBe('EXPIRED');
+
+    // Old expired offer ID must still be rejected with 409 OFFER_EXPIRED
+    const oldAccept = await accept(a.riders[0], first.offer_id);
+    expect(oldAccept.status).toBe(409);
+    expect(oldAccept.body.error.code).toBe('OFFER_EXPIRED');
+
+    // New offer ID succeeds and assigns the order
+    const ok = await accept(a.riders[0], second.offer_id);
+    expect(ok.status).toBe(200);
+    expect(ok.body.order).toMatchObject({ id: o.id, rider_id: a.riders[0].id, dispatch_status: 'ASSIGNED' });
+    expect((await Offer.findById(first.offer_id).lean())?.status).toBe('EXPIRED');
+    expect((await Offer.findById(second.offer_id).lean())?.status).toBe('ACCEPTED');
+  });
+
+  it('always prioritizes fresh riders who never received an offer over cooldown-elapsed riders', async () => {
+    config.dispatch.offerCooldownMs = 100;
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    // Rider 0 is closer (0.5 km), Rider 1 is farther (2.5 km) and initially offline
+    await ping(app, a.riders[0], at(R, 0.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Rider 0 gets offer 1, expires, and finishes cooldown
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offered');
+    const first = await Offer.findOne({ orderId: o.id, riderId: a.riders[0].id }).lean();
+    await processExpiry({ orderId: o.id, offerId: String(first!._id) }, false);
+    await sleep(150);
+
+    // Rider 1 comes online (never received an offer for this order) -> must be chosen ahead of Rider 0
+    await ping(app, a.riders[1], at(R, 2.5));
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offered');
+    const r1Offers = await offersOf(a.riders[1]);
+    expect(r1Offers).toHaveLength(1);
+    expect(r1Offers[0].order_id).toBe(o.id);
+    expect(await offersOf(a.riders[0])).toEqual([]);
+    await dispatchQueue.resume();
+  });
+
+  it('bounds retries by maxOffersPerRider and marks dispatch_status FAILED when exhausted', async () => {
+    config.dispatch.offerTtlMs = 400;
+    config.dispatch.offerCooldownMs = 100;
+    config.dispatch.retryDelayMs = 100;
+    config.dispatch.maxOffersPerRider = 2;
+    config.dispatch.maxAttempts = 4;
+    a = await makeActors(app, 1, 1, 1);
+    await ping(app, a.riders[0], at(a.restaurants[0], 0.5));
+    const o = await acceptedOrderFlow();
+
+    const failed = await waitFor(async () => (await Order.findById(o.id).lean())?.dispatchStatus === 'FAILED', 10000, 100);
+    expect(failed).toBe(true);
+    const offers = await Offer.find({ orderId: o.id, riderId: a.riders[0].id }).lean();
+    expect(offers).toHaveLength(2);
+    expect(offers.every((of) => of.status === 'EXPIRED')).toBe(true);
+  });
+
+  it('migrates legacy unique index orderId_1_riderId_1 to partial uniq_pending_order_rider safely', async () => {
+    a = await makeActors(app, 1, 1, 1);
+    const R = a.restaurants[0];
+    const o = await placeOrder(app, a.customers[0], R);
+
+    // Simulate a legacy production DB having the old full-unique index
+    await Offer.collection.dropIndex('uniq_pending_order_rider');
+    await Offer.collection.createIndex({ orderId: 1, riderId: 1 }, { unique: true, name: 'orderId_1_riderId_1' });
+
+    await ensureIndexes();
+    const names = (await Offer.collection.indexes()).map((i) => i.name);
+    expect(names).not.toContain('orderId_1_riderId_1');
+    expect(names).toContain('uniq_pending_order_rider');
+
+    // Allows a new PENDING offer after an EXPIRED offer, while still blocking two concurrent PENDING offers
+    await Offer.create({ orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 1000) });
+    await Offer.create({ orderId: o.id, riderId: a.riders[0].id, status: 'PENDING', expiresAt: new Date(Date.now() + 30_000) });
+    await expect(
+      Offer.create({ orderId: o.id, riderId: a.riders[0].id, status: 'PENDING', expiresAt: new Date(Date.now() + 30_000) }),
+    ).rejects.toMatchObject({ code: 11000 });
   });
 
   it('late acceptance after expiry is rejected even if the expiry timer has not run yet (DB-enforced)', async () => {
@@ -357,6 +462,28 @@ describe('Concurrency safety (atomic operations + DB constraints)', () => {
     const nextLive = await Offer.find({ orderId: o.id, status: 'PENDING' }).lean();
     expect(nextLive).toHaveLength(1);
     expect(String(nextLive[0].riderId)).toBe(a.riders[1].id);
+    await dispatchQueue.resume();
+  });
+
+  it('concurrent dispatch workers during post-cooldown retry create exactly ONE new PENDING offer', async () => {
+    config.dispatch.offerCooldownMs = 100;
+    config.dispatch.maxOffersPerRider = 2;
+    a = await makeActors(app, 1, 1, 1);
+    await ping(app, a.riders[0], at(a.restaurants[0], 0.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offered');
+    const first = await Offer.findOne({ orderId: o.id, riderId: a.riders[0].id }).lean();
+    await processExpiry({ orderId: o.id, offerId: String(first!._id) }, false);
+    await sleep(150);
+
+    const results = await Promise.all(Array.from({ length: 12 }, () => processDispatch({ orderId: o.id, attempt: 0 })));
+    expect(results.filter((r) => r === 'offered')).toHaveLength(1);
+    const pending = await Offer.find({ orderId: o.id, status: 'PENDING' }).lean();
+    expect(pending).toHaveLength(1);
+    expect(String(pending[0]._id)).not.toBe(String(first!._id));
+    expect(await Offer.countDocuments({ orderId: o.id, status: 'EXPIRED' })).toBe(1);
     await dispatchQueue.resume();
   });
 
