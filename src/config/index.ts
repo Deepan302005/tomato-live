@@ -37,6 +37,10 @@ const schema = z.object({
   MAX_OFFERS_PER_RIDER: z.coerce.number().int().positive().default(3),
   DISPATCH_RETRY_DELAY_MS: z.coerce.number().int().positive().default(3000),
   DISPATCH_MAX_ATTEMPTS: z.coerce.number().int().positive().default(120),
+  DISPATCH_EXHAUSTED_BACKOFF_MS: z.coerce.number().int().positive().default(15000),
+  DISPATCH_EXHAUSTED_MAX_BACKOFF_MS: z.coerce.number().int().positive().default(30000),
+  DISPATCH_EXHAUSTED_MAX_ATTEMPTS: z.coerce.number().int().positive().default(6),
+  DISPATCH_EXHAUSTED_MAX_WAIT_MS: z.coerce.number().int().positive().default(180000),
   RIDER_OFFLINE_AFTER_SECONDS: z.coerce.number().positive().default(60),
 
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
@@ -102,6 +106,10 @@ export const config = {
     maxOffersPerRider: env.MAX_OFFERS_PER_RIDER,
     retryDelayMs: env.DISPATCH_RETRY_DELAY_MS,
     maxAttempts: env.DISPATCH_MAX_ATTEMPTS,
+    exhaustedBackoffMs: env.DISPATCH_EXHAUSTED_BACKOFF_MS,
+    exhaustedMaxBackoffMs: env.DISPATCH_EXHAUSTED_MAX_BACKOFF_MS,
+    maxExhaustedAttempts: env.DISPATCH_EXHAUSTED_MAX_ATTEMPTS,
+    exhaustedMaxWaitMs: env.DISPATCH_EXHAUSTED_MAX_WAIT_MS,
     riderOfflineAfterMs: Math.round(env.RIDER_OFFLINE_AFTER_SECONDS * 1000),
   },
   rateLimit: {

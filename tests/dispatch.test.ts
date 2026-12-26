@@ -2,11 +2,12 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Express } from 'express';
-import { Worker } from 'bullmq';
+import { Job, Worker } from 'bullmq';
 import { config } from '../src/config';
 import { redis, KEYS, createBullConnection } from '../src/infra/redis';
 import { Offer, Order, ensureIndexes } from '../src/models';
-import { processDispatch, processExpiry } from '../src/modules/dispatch/dispatch.service';
+import { processDispatch, processExpiry, processSweep } from '../src/modules/dispatch/dispatch.service';
+import { handleDispatchJob } from '../src/modules/dispatch/dispatch.worker';
 import { DISPATCH_QUEUE, dispatchQueue, enqueueDispatch } from '../src/modules/dispatch/queue';
 import { Actor, Actors, auth, makeActors, payOrder, ping, placeOrder, resetData, setStatus, setupInfra, sleep, teardownInfra, waitFor } from './helpers';
 
@@ -237,7 +238,7 @@ describe('M4 dispatch behaviour', () => {
   });
 
   it('never re-offers during cooldown to a rider whose offer EXPIRED, and preserves active/accepted offers', async () => {
-    config.dispatch.maxAttempts = 3;
+    config.dispatch.maxAttempts = 1;
     config.dispatch.offerCooldownMs = 30_000;
     a = await makeActors(app, 2, 1, 1);
     const R = a.restaurants[0];
@@ -249,7 +250,7 @@ describe('M4 dispatch behaviour', () => {
     expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('offer_outstanding');
     expect(await Offer.findById(first.offer_id).lean()).not.toBeNull();
 
-    // Wait for expiry and maxAttempts=3 retries during cooldown -> rider 0 is NOT rapidly re-offered
+    // Wait for expiry and maxAttempts=1 check during cooldown -> rider 0 is NOT rapidly re-offered
     const failed = await waitFor(async () => (await Order.findById(o.id).lean())?.dispatchStatus === 'FAILED', 8000, 100);
     expect(failed).toBe(true);
     expect(await Offer.countDocuments({ orderId: o.id, riderId: a.riders[0].id })).toBe(1);
@@ -335,8 +336,11 @@ describe('M4 dispatch behaviour', () => {
     config.dispatch.offerTtlMs = 400;
     config.dispatch.offerCooldownMs = 100;
     config.dispatch.retryDelayMs = 100;
+    config.dispatch.exhaustedBackoffMs = 150;
+    config.dispatch.exhaustedMaxBackoffMs = 300;
+    config.dispatch.maxExhaustedAttempts = 3;
     config.dispatch.maxOffersPerRider = 2;
-    config.dispatch.maxAttempts = 4;
+    config.dispatch.maxAttempts = 10;
     a = await makeActors(app, 1, 1, 1);
     await ping(app, a.riders[0], at(a.restaurants[0], 0.5));
     const o = await acceptedOrderFlow();
@@ -346,6 +350,150 @@ describe('M4 dispatch behaviour', () => {
     const offers = await Offer.find({ orderId: o.id, riderId: a.riders[0].id }).lean();
     expect(offers).toHaveLength(2);
     expect(offers.every((of) => of.status === 'EXPIRED')).toBe(true);
+  });
+
+  it('cooldown retry schedules next job based on earliest remaining cooldown (clamped [retryDelayMs, 30s])', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    config.dispatch.offerCooldownMs = 12_000;
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.5));
+    await ping(app, a.riders[1], at(R, 1.0));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Rider 0 expired 2s ago (10s remaining), Rider 1 expired 0.5s ago (11.5s remaining) -> earliest ~10s
+    await Offer.insertMany([
+      { orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 2000), expiredAt: new Date(Date.now() - 2000) },
+      { orderId: o.id, riderId: a.riders[1].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 500), expiredAt: new Date(Date.now() - 500) },
+    ]);
+
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('retry_scheduled');
+    const delayed = await dispatchQueue.getJobs(['delayed']);
+    const job1 = delayed.find((j) => j.name === 'dispatch-order' && j.data.orderId === o.id && j.data.attempt === 1);
+    expect(job1).toBeDefined();
+    expect(job1!.opts.delay).toBeGreaterThanOrEqual(9000);
+    expect(job1!.opts.delay).toBeLessThanOrEqual(10_500);
+
+    // If remaining cooldown is > 30s, cap at 30_000 ms
+    config.dispatch.offerCooldownMs = 60_000;
+    expect(await processDispatch({ orderId: o.id, attempt: 1 })).toBe('retry_scheduled');
+    const delayed2 = await dispatchQueue.getJobs(['delayed']);
+    const job2 = delayed2.find((j) => j.name === 'dispatch-order' && j.data.orderId === o.id && j.data.attempt === 2);
+    expect(job2!.opts.delay).toBe(30_000);
+
+    // If remaining cooldown is < retryDelayMs (e.g. 500ms < 3000ms), clamp up to retryDelayMs (3000ms)
+    config.dispatch.offerCooldownMs = 2500;
+    expect(await processDispatch({ orderId: o.id, attempt: 2 })).toBe('retry_scheduled');
+    const delayed3 = await dispatchQueue.getJobs(['delayed']);
+    const job3 = delayed3.find((j) => j.name === 'dispatch-order' && j.data.orderId === o.id && j.data.attempt === 3);
+    expect(job3!.opts.delay).toBe(3000);
+    await dispatchQueue.resume();
+  });
+
+  it('maximum-offer exhaustion uses >=15s backoff, bounds waiting window, and lets a new rider accept during wait', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    config.dispatch.maxOffersPerRider = 2;
+    config.dispatch.maxAttempts = 120;
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Rider 0 exhausted all 2 offers -> ALL_NEARBY_RIDERS_MAX_OFFERS_REACHED
+    await Offer.insertMany([
+      { orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 90_000), expiredAt: new Date(Date.now() - 90_000) },
+      { orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 1000), expiredAt: new Date(Date.now() - 1000) },
+    ]);
+
+    // Check 0 -> schedules 15s backoff and records dispatchExhaustedAt + dispatchNextRetryAt
+    expect(await processDispatch({ orderId: o.id, attempt: 0, exhaustedAttempt: 0 })).toBe('retry_scheduled');
+    const orderAfter0 = await Order.findById(o.id).lean();
+    expect(orderAfter0?.dispatchExhaustedAt).toBeInstanceOf(Date);
+    expect(orderAfter0?.dispatchNextRetryAt).toBeInstanceOf(Date);
+    expect(orderAfter0!.dispatchNextRetryAt!.getTime() - Date.now()).toBeGreaterThan(10_000);
+
+    const delayed = await dispatchQueue.getJobs(['delayed']);
+    const exJob1 = delayed.find((j) => j.name === 'dispatch-order' && j.data.orderId === o.id && j.data.exhaustedAttempt === 1);
+    expect(exJob1).toBeDefined();
+    expect(exJob1!.opts.delay).toBe(15_000);
+
+    // Check 1 -> escalates to 30s backoff
+    expect(await processDispatch({ orderId: o.id, attempt: 1, exhaustedAttempt: 1 })).toBe('retry_scheduled');
+    const delayed2 = await dispatchQueue.getJobs(['delayed']);
+    const exJob2 = delayed2.find((j) => j.name === 'dispatch-order' && j.data.orderId === o.id && j.data.exhaustedAttempt === 2);
+    expect(exJob2!.opts.delay).toBe(30_000);
+
+    // New Rider 1 comes online during the waiting window -> must receive an offer without resetting Rider 0's 2 expired rows
+    await ping(app, a.riders[1], at(R, 1.0));
+    expect(await processDispatch({ orderId: o.id, attempt: 2, exhaustedAttempt: 2 })).toBe('offered');
+    const r1Offers = await offersOf(a.riders[1]);
+    expect(r1Offers).toHaveLength(1);
+    expect(await Offer.countDocuments({ orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED' })).toBe(2);
+    const acceptRes = await accept(a.riders[1], r1Offers[0].offer_id);
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.order).toMatchObject({ rider_id: a.riders[1].id, dispatch_status: 'ASSIGNED' });
+
+    // Separate order: exhausted retries terminate FAILED when maxExhaustedAttempts is reached (preserving order & EXPIRED history)
+    await redis.zrem(KEYS.riderGeo, a.riders[1].id);
+    await redis.zrem(KEYS.riderSeen, a.riders[1].id);
+    const o2 = await placeOrder(app, a.customers[0], R, 600);
+    await payOrder(app, o2);
+    await setStatus(app, R.token, o2.id, 'ACCEPTED');
+    await Order.updateOne({ _id: o2.id }, { $set: { riderId: null, dispatchStatus: 'SEARCHING' } });
+    await Offer.insertMany([
+      { orderId: o2.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 90_000), expiredAt: new Date(Date.now() - 90_000) },
+      { orderId: o2.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 1000), expiredAt: new Date(Date.now() - 1000) },
+    ]);
+    expect(await processDispatch({ orderId: o2.id, attempt: 5, exhaustedAttempt: config.dispatch.maxExhaustedAttempts - 1 })).toBe('failed');
+    const failedOrder = await Order.findById(o2.id).lean();
+    expect(failedOrder?.dispatchStatus).toBe('FAILED');
+    expect(failedOrder?.dispatchNextRetryAt).toBeUndefined();
+    expect(await Offer.countDocuments({ orderId: o2.id, riderId: a.riders[0].id, status: 'EXPIRED' })).toBe(2);
+    await dispatchQueue.resume();
+  });
+
+  it('processSweep() does not create duplicate jobs or reset attempts during intentional backoff', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    a = await makeActors(app, 1, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Order had a heartbeat 30s ago (< staleBefore of 22s), but has an intentional future dispatchNextRetryAt (+20s)
+    await Order.updateOne(
+      { _id: o.id },
+      {
+        $set: {
+          dispatchStatus: 'SEARCHING',
+          dispatchHeartbeatAt: new Date(Date.now() - 30_000),
+          dispatchNextRetryAt: new Date(Date.now() + 20_000),
+        },
+      },
+    );
+    const beforeJobs = (await dispatchQueue.getJobs(['waiting', 'paused', 'delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+
+    const sweep1 = await processSweep();
+    expect(sweep1.redispatched).toBe(0);
+    const afterJobs1 = (await dispatchQueue.getJobs(['waiting', 'paused', 'delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(afterJobs1).toHaveLength(beforeJobs.length);
+
+    // If dispatchNextRetryAt IS past staleBefore (lost delayed job), processSweep() DOES heal it
+    await Order.updateOne(
+      { _id: o.id },
+      { $set: { dispatchNextRetryAt: new Date(Date.now() - 30_000) } },
+    );
+    const sweep2 = await processSweep();
+    expect(sweep2.redispatched).toBe(1);
+    const healedOrder = await Order.findById(o.id).lean();
+    expect(healedOrder?.dispatchNextRetryAt).toBeUndefined();
+    await dispatchQueue.resume();
   });
 
   it('migrates legacy unique index orderId_1_riderId_1 to partial uniq_pending_order_rider safely', async () => {
@@ -484,6 +632,239 @@ describe('Concurrency safety (atomic operations + DB constraints)', () => {
     expect(pending).toHaveLength(1);
     expect(String(pending[0]._id)).not.toBe(String(first!._id));
     expect(await Offer.countDocuments({ orderId: o.id, status: 'EXPIRED' })).toBe(1);
+    await dispatchQueue.resume();
+  });
+
+  it('two concurrent empty-candidate dispatch jobs: only one schedules the next retry', async () => {
+    a = await makeActors(app, 0, 1, 1);
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+    await dispatchQueue.drain(true);
+    const cur = await Order.findById(o.id).lean();
+    const startSeq = cur!.dispatchSeq!;
+    expect(startSeq).toBeGreaterThanOrEqual(1);
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => processDispatch({ orderId: o.id, attempt: 0, seq: startSeq })),
+    );
+    expect(results.filter((r) => r === 'retry_scheduled')).toHaveLength(1);
+    expect(results.filter((r) => r === 'lost_retry_race' || r === 'stale_chain')).toHaveLength(7);
+    const delayed = (await dispatchQueue.getJobs(['delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(delayed).toHaveLength(1);
+    expect(delayed[0].data.seq).toBe(startSeq + 1);
+    await dispatchQueue.resume();
+  });
+
+  it('processSweep() racing with a delayed dispatch job leaves only one surviving chain', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    a = await makeActors(app, 0, 1, 1);
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+    await dispatchQueue.drain(true);
+
+    // Mark order stale so processSweep() wants to recover it while J1(seq) is also executing
+    await Order.updateOne(
+      { _id: o.id },
+      {
+        $set: {
+          dispatchHeartbeatAt: new Date(Date.now() - 30_000),
+          dispatchNextRetryAt: new Date(Date.now() - 30_000),
+        },
+      },
+    );
+    const before = await Order.findById(o.id).lean();
+    const seqBefore = before!.dispatchSeq!;
+
+    const [sweepRes, jobRes] = await Promise.all([
+      processSweep(),
+      processDispatch({ orderId: o.id, attempt: 2, seq: seqBefore }),
+    ]);
+
+    // Exactly one of {sweep, J1} claimed the transition
+    const sweepWon = sweepRes.redispatched === 1;
+    const jobWon = jobRes === 'retry_scheduled';
+    expect(Number(sweepWon) + Number(jobWon)).toBe(1);
+    if (sweepWon) expect(['stale_chain', 'lost_retry_race']).toContain(jobRes);
+
+    const allJobs = (await dispatchQueue.getJobs(['waiting', 'paused', 'delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(allJobs).toHaveLength(1);
+    const after = await Order.findById(o.id).lean();
+    expect(after!.dispatchSeq).toBe(seqBefore + 1);
+    expect(allJobs[0].data.seq).toBe(after!.dispatchSeq);
+
+    // A late stale job carrying seqBefore cannot start a second chain
+    expect(await processDispatch({ orderId: o.id, attempt: 3, seq: seqBefore })).toBe('stale_chain');
+    await dispatchQueue.resume();
+  });
+
+  it('stale job cannot resurrect FAILED or overwrite a newer dispatchSeq; old expiry cannot touch newer offer', async () => {
+    a = await makeActors(app, 2, 1, 1);
+    const R = a.restaurants[0];
+    await ping(app, a.riders[0], at(R, 0.5));
+    await ping(app, a.riders[1], at(R, 1.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    // Verify monotonic seq: ACCEPTED (1) -> OFFERED (2) -> EXPIRED (3) -> OFFERED (4)
+    const afterAccepted = await Order.findById(o.id).lean();
+    expect(afterAccepted!.dispatchSeq).toBe(1);
+
+    expect(await processDispatch({ orderId: o.id, attempt: 0, seq: 1 })).toBe('offered');
+    const afterOffer1 = await Order.findById(o.id).lean();
+    expect(afterOffer1!.dispatchSeq).toBe(2);
+    const offer1Id = String(afterOffer1!.currentOffer!.offerId);
+
+    // Stale seq=1 cannot touch seq=2 order
+    expect(await processDispatch({ orderId: o.id, attempt: 1, seq: 1 })).toBe('stale_chain');
+
+    // Offer 1 expires -> increments seq to 3 and enqueues seq=3 job
+    await dispatchQueue.drain(true);
+    expect(await processExpiry({ orderId: o.id, offerId: offer1Id }, true)).toBe('expired_requeued');
+    const afterExpiry = await Order.findById(o.id).lean();
+    expect(afterExpiry!.dispatchSeq).toBe(3);
+    const queued = (await dispatchQueue.getJobs(['waiting', 'paused', 'delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(queued).toHaveLength(1);
+    expect(queued[0].data.seq).toBe(3);
+
+    // Offer 2 claimed with seq=3 -> seq becomes 4
+    expect(await processDispatch({ orderId: o.id, attempt: 0, seq: 3 })).toBe('offered');
+    const afterOffer2 = await Order.findById(o.id).lean();
+    expect(afterOffer2!.dispatchSeq).toBe(4);
+    const offer2Id = String(afterOffer2!.currentOffer!.offerId);
+
+    // Old expiry job for offer1Id cannot invalidate offer2Id or bump seq
+    expect(await processExpiry({ orderId: o.id, offerId: offer1Id }, true)).toBe('stale');
+    const stillOffer2 = await Order.findById(o.id).lean();
+    expect(String(stillOffer2!.currentOffer!.offerId)).toBe(offer2Id);
+    expect(stillOffer2!.dispatchSeq).toBe(4);
+
+    // Once FAILED, stale jobs (even without seq) cannot resurrect it to SEARCHING
+    await Order.updateOne({ _id: o.id }, { $set: { dispatchStatus: 'FAILED', currentOffer: null } });
+    expect(await processDispatch({ orderId: o.id, attempt: 0, seq: 4 })).toBe('skipped');
+    expect(await processDispatch({ orderId: o.id, attempt: 0 })).toBe('skipped');
+    expect((await Order.findById(o.id).lean())?.dispatchStatus).toBe('FAILED');
+    await dispatchQueue.resume();
+  });
+
+  it('exhausted waiting deadline remains bounded after sweep recovery without resetting dispatchSeq', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    config.dispatch.maxOffersPerRider = 2;
+    config.dispatch.exhaustedMaxWaitMs = 180_000;
+    a = await makeActors(app, 1, 1, 1);
+    await ping(app, a.riders[0], at(a.restaurants[0], 0.5));
+    await dispatchQueue.pause();
+    const o = await acceptedOrderFlow();
+
+    await Offer.insertMany([
+      { orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 200_000), expiredAt: new Date(Date.now() - 200_000) },
+      { orderId: o.id, riderId: a.riders[0].id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 181_000), expiredAt: new Date(Date.now() - 181_000) },
+    ]);
+
+    // Simulate an order that entered exhausted backoff >180s ago and lost its delayed job
+    const exhaustedAt = new Date(Date.now() - 185_000);
+    await Order.updateOne(
+      { _id: o.id },
+      {
+        $set: {
+          dispatchSeq: 7,
+          dispatchStatus: 'SEARCHING',
+          dispatchHeartbeatAt: new Date(Date.now() - 40_000),
+          dispatchNextRetryAt: new Date(Date.now() - 35_000),
+          dispatchExhaustedAt: exhaustedAt,
+        },
+      },
+    );
+    await dispatchQueue.drain(true);
+
+    const sweep = await processSweep();
+    expect(sweep.redispatched).toBe(1);
+    const afterSweep = await Order.findById(o.id).lean();
+    expect(afterSweep!.dispatchSeq).toBe(8); // incremented, never reset to 0
+    expect(afterSweep!.dispatchExhaustedAt?.getTime()).toBe(exhaustedAt.getTime()); // preserved
+
+    const recoveredJobs = (await dispatchQueue.getJobs(['waiting', 'paused', 'delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(recoveredJobs).toHaveLength(1);
+    expect(recoveredJobs[0].data.seq).toBe(8);
+
+    // Recovered job runs with attempt=0, exhaustedAttempt=0, yet fails immediately because dispatchExhaustedAt >= 180s ago
+    expect(await processDispatch(recoveredJobs[0].data)).toBe('failed');
+    expect((await Order.findById(o.id).lean())?.dispatchStatus).toBe('FAILED');
+    await dispatchQueue.resume();
+  });
+
+  it('worker boundary normalizes legacy jobs without seq to 0 and prevents hijacking/failing sweep-recovered orders', async () => {
+    config.dispatch.retryDelayMs = 3000;
+    config.dispatch.maxAttempts = 120;
+    a = await makeActors(app, 0, 1, 1);
+    await dispatchQueue.pause();
+
+    // Simulate a legacy pre-fencing order recovered by processSweep(): dispatchSeq becomes 1
+    const o = await acceptedOrderFlow();
+    await dispatchQueue.drain(true);
+    await Order.updateOne(
+      { _id: o.id },
+      {
+        $set: {
+          dispatchSeq: 0,
+          dispatchStatus: 'SEARCHING',
+          dispatchHeartbeatAt: new Date(Date.now() - 30_000),
+          dispatchNextRetryAt: new Date(Date.now() - 30_000),
+        },
+      },
+    );
+    const sweep = await processSweep();
+    expect(sweep.redispatched).toBe(1);
+    const recovered = await Order.findById(o.id).lean();
+    expect(recovered!.dispatchSeq).toBe(1);
+
+    // 1. Direct worker-handler check: legacy job without `seq` & stale high attempt=119 is normalized to seq=0 -> stale_chain
+    const res = await handleDispatchJob({
+      name: 'dispatch-order',
+      data: { orderId: o.id, attempt: 119, exhaustedAttempt: 5 },
+    });
+    expect(res).toBe('stale_chain');
+    const afterDirect = await Order.findById(o.id).lean();
+    expect(afterDirect!.dispatchStatus).toBe('SEARCHING');
+    expect(afterDirect!.dispatchSeq).toBe(1);
+
+    // 2. Real BullMQ Worker check: enqueue a legacy job without `seq` (attempt=119) onto dispatchQueue and let live worker run it
+    await dispatchQueue.drain(true);
+    const legacyBullJob = await dispatchQueue.add(
+      'dispatch-order',
+      { orderId: o.id, attempt: 119 },
+      { jobId: `legacy_${o.id}_${Date.now()}` },
+    );
+    await dispatchQueue.resume();
+    const finished = await waitFor(async () => {
+      const j = await Job.fromId(dispatchQueue, legacyBullJob.id!);
+      return j && (await j.getState()) === 'completed' ? j : null;
+    }, 8000, 50);
+    expect(finished.returnvalue).toBe('stale_chain');
+
+    const afterWorker = await Order.findById(o.id).lean();
+    expect(afterWorker!.dispatchStatus).toBe('SEARCHING');
+    expect(afterWorker!.dispatchSeq).toBe(1);
+
+    // 3. Pre-fencing order still at dispatchSeq=0: legacy job with no seq runs once (seq 0 -> 1) and preserves other fields
+    await dispatchQueue.pause();
+    await Order.updateOne({ _id: o.id }, { $set: { dispatchSeq: 0, dispatchStatus: 'SEARCHING' }, $unset: { dispatchNextRetryAt: 1 } });
+    await dispatchQueue.drain(true);
+    expect(
+      await handleDispatchJob({ name: 'dispatch-order', data: { orderId: o.id, attempt: 3, exhaustedAttempt: 0 } }),
+    ).toBe('retry_scheduled');
+    const nextJobs = (await dispatchQueue.getJobs(['delayed'])).filter(
+      (j) => j.name === 'dispatch-order' && j.data.orderId === o.id,
+    );
+    expect(nextJobs).toHaveLength(1);
+    expect(nextJobs[0].data).toMatchObject({ orderId: o.id, attempt: 4, seq: 1 });
     await dispatchQueue.resume();
   });
 

@@ -57,7 +57,10 @@ const orderSchema = new Schema(
     assignedAt: Date,
     dispatchStatus: { type: String, enum: DISPATCH_STATUSES, default: 'NONE' },
     dispatchAttempts: { type: Number, default: 0 },
+    dispatchSeq: { type: Number, default: 0 },
     dispatchHeartbeatAt: Date,
+    dispatchNextRetryAt: Date,
+    dispatchExhaustedAt: Date,
     /** The single outstanding offer for this order (compare-and-set arbiter for accept/expire). */
     currentOffer: {
       type: new Schema(

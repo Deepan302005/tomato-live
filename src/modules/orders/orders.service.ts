@@ -218,26 +218,39 @@ export async function transitionOrder(actor: AuthUser, id: string, body: unknown
   const now = new Date();
   const set: Record<string, unknown> = { status: to };
   const unset: Record<string, 1> = {};
+  const inc: Record<string, number> = {};
   const filter: Record<string, unknown> = { _id: order._id, status: order.status };
 
   if (to === 'ACCEPTED') {
     filter.paymentStatus = 'PAID';
     Object.assign(set, { acceptedAt: now, dispatchStatus: 'SEARCHING', dispatchAttempts: 0, dispatchHeartbeatAt: now });
+    unset.dispatchNextRetryAt = 1;
+    unset.dispatchExhaustedAt = 1;
+    inc.dispatchSeq = 1;
   } else if (to === 'READY') set.readyAt = now;
   else if (to === 'PICKED_UP') { set.pickedUpAt = now; if (order.riderId) filter.riderId = order.riderId; }
   else if (to === 'DELIVERED') {
     set.deliveredAt = now;
     set.currentOffer = null;
     unset.riderSlot = 1; // frees the rider's capacity slot atomically with the status change
+    unset.dispatchNextRetryAt = 1;
+    unset.dispatchExhaustedAt = 1;
     if (order.riderId) filter.riderId = order.riderId;
   } else if (to === 'CANCELLED') {
     Object.assign(set, { cancelReason: reason ?? null, cancelledBy: `${actor.role}:${actor.id}`, dispatchStatus: 'CANCELLED', currentOffer: null });
     unset.riderSlot = 1;
+    unset.dispatchNextRetryAt = 1;
+    unset.dispatchExhaustedAt = 1;
   }
 
   const updated = (await Order.findOneAndUpdate(
     filter,
-    { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}), $push: { history: { status: to, at: now, by: `${actor.role}:${actor.id}` } } },
+    {
+      $set: set,
+      ...(Object.keys(unset).length ? { $unset: unset } : {}),
+      ...(Object.keys(inc).length ? { $inc: inc } : {}),
+      $push: { history: { status: to, at: now, by: `${actor.role}:${actor.id}` } },
+    },
     { new: true },
   ).lean()) as OrderLean | null;
 
@@ -255,7 +268,7 @@ export async function transitionOrder(actor: AuthUser, id: string, body: unknown
   }
   if (to === 'ACCEPTED') {
     try {
-      await enqueueDispatch(String(updated._id)); // the HTTP request only *enqueues*; BullMQ workers do the dispatch
+      await enqueueDispatch(String(updated._id), 0, 0, 0, updated.dispatchSeq ?? 1); // the HTTP request only *enqueues*; BullMQ workers do the dispatch
     } catch (err) {
       logger.error({ err: (err as Error).message, orderId: String(updated._id) }, 'failed to enqueue dispatch; sweeper will recover');
     }
